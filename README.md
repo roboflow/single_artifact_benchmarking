@@ -79,34 +79,20 @@ uv sync --python 3.12 --extra mac --extra coreai
 
 #### Jetson
 
-SAB supports JetPack 5.1.1, JetPack 6.2 and JetPack 7.2. PyPI has no Jetson builds of torch with CUDA or ONNX Runtime with CUDA. Thus, do not use `uv sync` on a Jetson. Run SAB in the Roboflow Inference server image for your JetPack, which already has these packages:
-
-| JetPack | Image | Python | TensorRT | More steps |
-|---|---|---|---|---|
-| 5.1.1 | `roboflow/roboflow-inference-server-jetson-5.1.1` | 3.12 | 10.8 | Add `-e PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=upb` to the `docker run` command. With the value that the image sets, `import onnx` fails. |
-| 6.2 | `roboflow/roboflow-inference-server-jetson-6.2.0` | 3.10 | 10.7 | None. |
-| 7.2 | `roboflow/roboflow-inference-server-jetson-7.2.0` | 3.12 | 11.4 | SAB does not support TensorRT 11, and the image has no `pip`. Use the install commands for JetPack 7.2. |
-
-For example, start the image for JetPack 6.2:
+SAB supports JetPack 7.2. PyPI has no Jetson builds of torch with CUDA or ONNX Runtime with CUDA. Thus, do not use `uv sync` on a Jetson. Run SAB in the Roboflow Inference server image for JetPack 7.2, which already has these packages:
 
 ```bash
-docker run --rm -it --runtime nvidia -v "$PWD":/sab -w /sab --entrypoint bash roboflow/roboflow-inference-server-jetson-6.2.0
+docker run --rm -it --runtime nvidia -v "$PWD":/sab -w /sab --entrypoint bash roboflow/roboflow-inference-server-jetson-7.2.0
 ```
 
-In the container, install SAB with no extra. `pip` keeps the installed packages that satisfy the SAB requirements, and SAB uses the TensorRT and ONNX Runtime packages of the image:
-
-```bash
-python3 -m pip install .
-```
-
-On JetPack 7.2, use these install commands instead:
+The image has TensorRT 11, which SAB does not support, and it has no `pip`. In the container, install `pip`, then install SAB with the `tensorrt` extra. `pip` keeps the installed packages that satisfy the SAB requirements, such as torch and ONNX Runtime:
 
 ```bash
 apt-get update && apt-get install -y --no-install-recommends python3-pip
 python3 -m pip install --break-system-packages ".[tensorrt]"
 ```
 
-The `tensorrt` extra installs TensorRT 10 next to the TensorRT 11 of the image. Python then imports TensorRT 10, so all hosts build their engines with the same major version.
+The `tensorrt` extra installs TensorRT 10 next to the TensorRT 11 of the image. Python then imports TensorRT 10, so a Jetson builds its engines with the same TensorRT major version as the other hosts.
 
 Then run the benchmarks:
 
@@ -114,9 +100,9 @@ Then run the benchmarks:
 python3 -m sab.benchmark_all <path to coco val dir> <path to coco val annotations>
 ```
 
-To add the OpenVINO CPU rows, add the `openvino` extra to the install command: `".[openvino]"`, or `".[tensorrt,openvino]"` on JetPack 7.2.
+To add the OpenVINO CPU rows, install `".[tensorrt,openvino]"`.
 
-SAB does not set the Jetson clocks. Before a run, set the maximum power mode and the maximum clocks on the host. The ID of the maximum power mode is different for each module. For example, it is 0 on an AGX Orin and 2 on an Orin Nano Super. Find the ID of your module in `/etc/nvpmodel.conf`:
+SAB does not set the Jetson clocks. Before a run, set the maximum power mode and the maximum clocks on the host. The ID of the maximum power mode is different for each module. Find the ID of your module in `/etc/nvpmodel.conf`:
 
 ```bash
 sudo nvpmodel -m <ID of the maximum mode>
@@ -126,7 +112,7 @@ sudo nvpmodel -m <ID of the maximum mode>
 sudo jetson_clocks
 ```
 
-The results file records the board, the L4T release and the power mode. A container hides the device tree and has no `nvpmodel`. There, SAB detects the Jetson from `/etc/nv_tegra_release` or from the `RUNNING_ON_JETSON` variable that the Inference images set. The board and the power mode are then empty, and the L4T release is empty when the container does not have that file.
+The results file records the board, the L4T release and the power mode. In the container, SAB detects the Jetson from `/etc/nv_tegra_release` or from the `RUNNING_ON_JETSON` variable that the image sets. The container hides the device tree and has no `nvpmodel`, so the board and the power mode are empty there.
 
 The benchmark scripts have rows only for the `.onnx` artifacts in the bucket. TensorRT, ONNX Runtime and OpenVINO read these files directly. The LiteRT, ExecuTorch, Core ML and Core AI runtimes need exported artifacts, so the scripts have no rows for them. To benchmark such an artifact, give its `ArtifactBenchmarkRequest` to `run_benchmark_on_artifacts`.
 
