@@ -77,6 +77,43 @@ On macOS 27, add the `coreai` extra for Core AI. The `coreai-core` wheels exist 
 uv sync --python 3.12 --extra mac --extra coreai
 ```
 
+#### Jetson
+
+SAB supports JetPack 7.2. PyPI has no Jetson builds of torch with CUDA or ONNX Runtime with CUDA. Thus, do not use `uv sync` on a Jetson. Run SAB in the Roboflow Inference server image for JetPack 7.2, which already has these packages:
+
+```bash
+docker run --rm -it --runtime nvidia -v "$PWD":/sab -w /sab --entrypoint bash roboflow/roboflow-inference-server-jetson-7.2.0
+```
+
+The image has TensorRT 11, which SAB does not support, and it has no `pip`. In the container, install `pip`, then install SAB with the `tensorrt` extra. `pip` keeps the installed packages that satisfy the SAB requirements, such as torch and ONNX Runtime:
+
+```bash
+apt-get update && apt-get install -y --no-install-recommends python3-pip
+python3 -m pip install --break-system-packages ".[tensorrt]"
+```
+
+The `tensorrt` extra installs TensorRT 10 next to the TensorRT 11 of the image. Python then imports TensorRT 10, so a Jetson builds its engines with the same TensorRT major version as the other hosts.
+
+Then run the benchmarks:
+
+```bash
+python3 -m sab.benchmark_all <path to coco val dir> <path to coco val annotations>
+```
+
+To add the OpenVINO CPU rows, install `".[tensorrt,openvino]"`.
+
+SAB does not set the Jetson clocks. Before a run, set the maximum power mode and the maximum clocks on the host. The ID of the maximum power mode is different for each module. Find the ID of your module in `/etc/nvpmodel.conf`:
+
+```bash
+sudo nvpmodel -m <ID of the maximum mode>
+```
+
+```bash
+sudo jetson_clocks
+```
+
+The results file records the board, the L4T release and the power mode. In the container, SAB detects the Jetson from `/etc/nv_tegra_release` or from the `RUNNING_ON_JETSON` variable that the image sets. The container hides the device tree and has no `nvpmodel`, so the board and the power mode are empty there.
+
 The benchmark scripts have rows only for the `.onnx` artifacts in the bucket. TensorRT, ONNX Runtime and OpenVINO read these files directly. The LiteRT, ExecuTorch, Core ML and Core AI runtimes need exported artifacts, so the scripts have no rows for them. To benchmark such an artifact, give its `ArtifactBenchmarkRequest` to `run_benchmark_on_artifacts`.
 
 ### Options
@@ -120,9 +157,12 @@ OpenVINO rows read the existing `.onnx` files and compile them on the host, as T
 | Device | Signal |
 |---|---|
 | NVIDIA GPU | NVML clock events. SAB locks the clocks to their maximum during the run. |
+| Jetson GPU | GPU frequency from `/sys/class/devfreq`, polled while the model runs. |
 | x86 Linux CPU | Core frequencies from `/sys/devices/system/cpu/cpu*/cpufreq`, polled while the model runs. |
 | Mac (all devices) | `ProcessInfo.thermalState`, polled during the run. `serious` or higher counts as throttling, because Apple places the performance impact there. |
 | Other | None. The `Throttled` column shows `?`. |
+
+On a Jetson, a GPU frequency below the baseline counts as throttling. This signal is reliable only when `jetson_clocks` holds the GPU at its maximum frequency.
 
 SAB reads the core frequencies only while the model runs. Between images, a scaling governor such as `schedutil` slows the idle cores, and SAB does not count that as throttling. The baseline is the first frequency read during an inference.
 
