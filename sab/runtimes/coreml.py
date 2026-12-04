@@ -79,11 +79,9 @@ class _CoreMLProfiler(CPUProfiler):
 class CoreMLRuntime(Runtime):
     """Runs a Core ML artifact. Individual image calls time `MLModel.predict()`.
 
-    The timed call includes the conversion of the inputs to `MLMultiArray`, or to a pixel buffer for an
-    image input, and of the outputs
-    back to numpy. Zero-buffer NPU evaluation also measures the native prediction loop. On gpu and npu, Core ML runs the
-    operations that the device does not support on the CPU. An image-type input scales its pixels
-    inside the model, so it takes 0-255 values: its rows set `normalized_in_graph`.
+    The image-loop timer includes conversion between Python and Core ML inputs and outputs.
+    Zero-buffer NPU rows also time predictions under sustained load. Core ML can place ops
+    on the CPU. Image inputs take 0–255 pixel values when the artifact applies scaling.
     """
 
     name: ClassVar[str] = "coreml"
@@ -100,8 +98,7 @@ class CoreMLRuntime(Runtime):
         }[device]
         self.model = ct.models.MLModel(artifact_path, compute_units=compute_units)
         self.profiler = _CoreMLProfiler()
-        self._capture_first_feed = False
-        self._first_feed = None
+        self._capture_into = None
         self.input_device = "cpu"
 
         self._features = {
@@ -129,8 +126,9 @@ class CoreMLRuntime(Runtime):
     def run(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         feed = self._to_feed(inputs)
 
-        if self._capture_first_feed and self._first_feed is None:
-            self._first_feed = feed
+        if self._capture_into is not None:
+            self._capture_into.update(feed)
+            self._capture_into = None
         if self.profiler.image_loop_stats is not None:
             self.profiler.reset()  # a new per-image series after a completed native pass
         with self.profiler.profile():
@@ -139,26 +137,29 @@ class CoreMLRuntime(Runtime):
         return {name: torch.from_numpy(np.array(value)) for name, value in outputs.items()}
 
     @contextmanager
-    def steady_state_pass(self, busy):
-        """Keep the first actual feed, including any model-specific extra inputs."""
+    def sustained_load_pass(self, busy):
+        """Time a repeated input so dataset processing cannot set the ANE request cadence."""
         if self.device != "npu":
             yield
             return
 
         from sab.runtimes.coreml_timing import measure_serial
 
-        self._capture_first_feed = True
+        first_feed = {}
+        self._capture_into = first_feed
         try:
             yield
-            if self._first_feed is not None:
-                with busy():
-                    samples = measure_serial(self.model.get_compiled_model_path(), self._first_feed,
-                                             warmups=SERIAL_WARMUPS, iterations=SERIAL_ITERATIONS)
-                self.profiler.image_loop_stats = self.profiler.get_stats()
-                self.profiler.timings[:] = samples
         finally:
-            self._first_feed = None
-            self._capture_first_feed = False
+            self._capture_into = None
+
+        if first_feed:
+            with busy():
+                samples = measure_serial(
+                    self.model.get_compiled_model_path(), first_feed,
+                    warmups=SERIAL_WARMUPS, iterations=SERIAL_ITERATIONS,
+                )
+            self.profiler.image_loop_stats = self.profiler.get_stats()
+            self.profiler.timings[:] = samples
 
     def warmup(self, num_iterations: int = WARMUP_ITERATIONS):
         """Run zero inputs through the model to warm caches before real measurements begin."""

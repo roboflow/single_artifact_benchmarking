@@ -1,5 +1,6 @@
-"""macOS Core ML steady-state timing on a prepared, real evaluation input."""
+"""Keep host-side work outside the sustained ANE load used for latency timing."""
 import ctypes
+import io
 import os
 import plistlib
 import subprocess
@@ -7,7 +8,6 @@ import tempfile
 from functools import cache
 from pathlib import Path
 
-import numpy as np
 from PIL import Image
 
 
@@ -19,7 +19,7 @@ def _helper():
         source = Path(__file__).with_name("coreml_serial.m")
         build = subprocess.run(
             ["/usr/bin/xcrun", "clang", "-dynamiclib", "-O2", "-fobjc-arc", str(source),
-             "-framework", "Foundation", "-framework", "CoreML", "-framework", "CoreVideo", "-o", str(library)],
+             "-framework", "Foundation", "-framework", "CoreML", "-framework", "ImageIO", "-framework", "CoreGraphics", "-o", str(library)],
             capture_output=True, text=True,
         )
         if build.returncode:
@@ -36,9 +36,12 @@ def measure_serial(compiled_path, feed, *, warmups, iterations):
         raise ValueError("iterations must be positive and warmups nonnegative")
     inputs = {}
     for name, value in feed.items():
-        array = np.asarray(value)
-        inputs[name] = {"dtype": "rgb" if isinstance(value, Image.Image) else array.dtype.name,
-                        "shape": list(array.shape), "data": array.tobytes(order="C")}
+        if isinstance(value, Image.Image):
+            encoded = io.BytesIO()
+            value.save(encoded, format="PNG")
+            inputs[name] = {"png": encoded.getvalue()}
+        else:
+            inputs[name] = {"dtype": value.dtype.name, "shape": list(value.shape), "data": value.tobytes(order="C")}
     payload = plistlib.dumps(inputs, fmt=plistlib.FMT_BINARY)
     samples = (ctypes.c_double * iterations)()
     error = ctypes.create_string_buffer(2048)

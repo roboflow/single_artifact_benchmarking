@@ -39,7 +39,8 @@ def run_timed_pass(
     image goes through open, to_tensor, transfer, infer, then the buffer sleep.
 
     The pass owns the profiler: it clears any earlier samples at entry, so the
-    returned statistics describe this pass alone. Read raw samples off
+    returned statistics describe this pass alone. For zero-buffer Core ML NPU runs,
+    the primary series comes from a sustained load after the dataset pass. Read raw samples off
     `inference.profiler.timings` after the call if you need the series.
 
     Args:
@@ -67,10 +68,10 @@ def run_timed_pass(
     monitor_context = monitor if monitor is not None else nullcontext()
     busy = monitor.busy if monitor is not None else nullcontext
 
-    # A runtime can add a steady-state timing pass while the monitor is open.
-    # Explicitly paced requests always use the per-image timings.
-    steady_state = getattr(getattr(inference, "runtime", None), "steady_state_pass", None)
-    timing_context = steady_state(busy) if steady_state and buffer_time == 0 else nullcontext()
+    # Leave requested cooling gaps intact. Otherwise the ANE runtime can hold
+    # demand steady for its latency samples while the thermal monitor is open.
+    sustained_load = getattr(getattr(inference, "runtime", None), "sustained_load_pass", None)
+    timing_context = sustained_load(busy) if sustained_load and buffer_time == 0 else nullcontext()
     with monitor_context, timing_context:
         for index, image_path in enumerate(tqdm(image_paths)):
             image = Image.open(image_path).convert("RGB")
