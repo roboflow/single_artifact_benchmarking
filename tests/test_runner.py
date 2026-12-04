@@ -297,3 +297,17 @@ def test_a_crash_keeps_the_saved_rows_and_the_next_run_resumes_from_them(harness
     rows = run_many(requests, output)
     assert harness.evaluated == [("b.onnx", None)]
     assert len(rows) == 2 and saved_paths(output) == ["a.onnx", "b.onnx"]
+
+
+def test_resume_replaces_a_legacy_coreml_npu_row_once(harness, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeRuntime, "name", "coreml")
+    request = make_request(device="npu")
+    path = tmp_path / "results.json"
+    stored = run_many([request], path)
+    assert "method" not in stored[0]["latency_stats"]
+    run_many([request], path)
+    assert len(harness.evaluated) == 2
+    stored[0]["latency_stats"]["method"] = "coreml_native_serial"
+    path.write_text(json.dumps(stored))
+    run_many([request], path)
+    assert len(harness.evaluated) == 2

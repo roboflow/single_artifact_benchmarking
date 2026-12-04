@@ -67,7 +67,11 @@ def run_timed_pass(
     monitor_context = monitor if monitor is not None else nullcontext()
     busy = monitor.busy if monitor is not None else nullcontext
 
-    with monitor_context:
+    # A runtime can add a steady-state timing pass while the monitor is open.
+    # Explicitly paced requests always use the per-image timings.
+    steady_state = getattr(getattr(inference, "runtime", None), "steady_state_pass", None)
+    timing_context = steady_state(busy) if steady_state and buffer_time == 0 else nullcontext()
+    with monitor_context, timing_context:
         for index, image_path in enumerate(tqdm(image_paths)):
             image = Image.open(image_path).convert("RGB")
             initial_shape = image.size

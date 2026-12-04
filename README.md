@@ -106,12 +106,17 @@ Each runtime times the smallest call that runs the full graph. Preprocessing and
 | OpenVINO | `InferRequest.infer()` | None (CPU). |
 | LiteRT | `Interpreter.invoke()` | None (CPU). |
 | ExecuTorch | `ExecuTorchMethod.execute()` | None (CPU). With Core ML (`npu`), included. |
-| Core ML | `MLModel.predict()` | Included, with the conversion of the inputs to `MLMultiArray` (a pixel buffer for an image input) and of the outputs to numpy. |
+| Core ML (NPU, zero buffer) | Synchronous native `predictionFromFeatures:error:` on a prepared input | Core ML handles transfers within prediction. SAB prepares the input once before warmup. |
+| Core ML (per-image timings) | `MLModel.predict()` | Includes input and output conversion in coremltools. |
 | Core AI | One call of the inference function | Included. |
 
 A LiteRT artifact can take NHWC input, or quantized int8 input. The runtime converts the input before the timed call, and dequantizes the outputs after it. The conversion is not in the latency.
 
 Core ML and Core AI decide which compute unit runs each op. The `cpu` rows allow only the CPU. The `gpu` and `npu` rows prefer the GPU or the Neural Engine, and the runtime can put the ops that this unit does not support on the CPU.
+
+For Core ML NPU runs with `buffer_time=0`, the latency column reports steady-state batch-one prediction time. SAB takes the first preprocessed evaluation image and its auxiliary inputs, warms the same compiled artifact for 50 predictions, then times 240 synchronous predictions in a native loop. Each call finishes before the next starts. Python image decoding, tensor conversion and postprocessing can leave gaps between requests, and on Apple silicon that spacing can change the latency of the prediction itself.
+
+The result records `latency_stats.method = "coreml_native_serial"`. The `latency_stats.image_loop` field retains the full distribution summary across the selected dataset, including the sample count. Use it for input-dependent workloads and comparisons with earlier SAB rows. The normal image loop supplies every output used for mAP. Paced, CPU and GPU requests report `coremltools_predict` directly. Resuming a zero-buffer NPU row that predates the method field measures it again. The native timer uses the Xcode Command Line Tools on macOS and compiles once per benchmark process.
 
 OpenVINO rows read the existing `.onnx` files and compile them on the host, as TensorRT rows do. They set `INFERENCE_PRECISION_HINT` from the precision of the row. On a CPU with no native fp16, the fp16 rows are skipped, because OpenVINO compiles them in f32.
 

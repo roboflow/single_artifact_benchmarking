@@ -156,3 +156,50 @@ def test_is_available_is_false_for_an_unknown_device_and_off_macos(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "linux")
     assert not CoreMLRuntime.is_available("cpu")
+
+
+@pytest.mark.parametrize("fixture", ["float16_model", "image_and_sizes_model"])
+def test_native_helper_times_actual_coreml_features(fixture, request):
+    from sab.runtimes.coreml_timing import measure_serial
+
+    multi_input = fixture == "image_and_sizes_model"
+    name = "image" if multi_input else "images"
+    runtime = CoreMLRuntime(request.getfixturevalue(fixture), "npu", "fp16", image_input_name=name)
+    inputs = {name: torch.rand(1, 3, SIDE, SIDE)}
+    if multi_input:
+        inputs["orig_target_sizes"] = torch.tensor([[480, 640]])
+    feed = runtime._to_feed(inputs)
+    samples = measure_serial(runtime.model.get_compiled_model_path(), feed, warmups=2, iterations=3)
+    assert len(samples) == 3 and all(t > 0 for t in samples)
+
+
+def test_evaluation_reports_native_and_image_loop_samples(double_model, tmp_path, monkeypatch):
+    from PIL import Image
+    from sab.evaluation import run_timed_pass
+    from sab.processors import Pipeline
+    from tests.fakes import FakeProcessor
+
+    runtime = CoreMLRuntime(double_model, "npu", "fp32")
+    pipeline = Pipeline(runtime, FakeProcessor(runtime.input_spec))
+    paths = []
+    for i in (25, 125):
+        path = tmp_path / f"{i}.png"
+        Image.new("RGB", (SIDE, SIDE), color=(i, i, i)).save(path)
+        paths.append(str(path))
+
+    def measure(path, feed, *, warmups, iterations):
+        assert path == runtime.model.get_compiled_model_path()
+        np.testing.assert_allclose(feed["images"], 25 / 255)
+        assert warmups == 50 and iterations == 240
+        return [1.25] * iterations
+
+    monkeypatch.setattr("sab.runtimes.coreml_timing.measure_serial", measure)
+    seen = []
+    stats = run_timed_pass(pipeline, paths, on_result=lambda i, *_: seen.append(i))
+    assert seen == [0, 1]
+    assert stats["method"] == "coreml_native_serial" and stats["count"] == 240 and stats["median"] == 1.25
+    assert stats["image_loop"]["method"] == "coremltools_predict" and stats["image_loop"]["count"] == 2
+    assert runtime.profiler.timings == [1.25] * 240
+    paced = run_timed_pass(pipeline, paths, buffer_time=0.1, sleep_fn=lambda _: None)
+    assert paced["method"] == "coremltools_predict" and paced["count"] == 2
+    assert "image_loop" not in paced

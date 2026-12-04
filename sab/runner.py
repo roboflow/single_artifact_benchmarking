@@ -135,9 +135,17 @@ def run_benchmark_on_artifacts(
 
         key = request.key()
         if key in stored_index and not rerun:
-            print(f"Keeping the saved row for {request.artifact_path} ({request.runtime_name}, {request.device}, {request.precision}). Use rerun to run it again.")
-            rows.append(stored_rows[stored_index[key]])
-            continue
+            stored = stored_rows[stored_index[key]]
+            # Older Core ML NPU rows measured the Python image loop. Replace them
+            # on resume so a cached median cannot masquerade as a new measurement.
+            legacy_coreml = (
+                request.runtime_name == "coreml" and request.device == "npu" and request.buffer_time == 0
+                and "method" not in (stored.get("latency_stats") or {})
+            )
+            if not legacy_coreml:
+                print(f"Keeping the saved row for {request.artifact_path} ({request.runtime_name}, {request.device}, {request.precision}). Use rerun to run it again.")
+                rows.append(stored)
+                continue
 
         try:
             row = run_benchmark_on_artifact(request, images_dir, annotations_file_path)
