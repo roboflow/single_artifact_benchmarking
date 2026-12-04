@@ -106,7 +106,8 @@ Each runtime times the smallest call that runs the full graph. Preprocessing and
 | OpenVINO | `InferRequest.infer()` | None (CPU). |
 | LiteRT | `Interpreter.invoke()` | None (CPU). |
 | ExecuTorch | `ExecuTorchMethod.execute()` | None (CPU). With Core ML (`npu`), included. |
-| Core ML | `MLModel.predict()` | Included, with the conversion of the inputs to `MLMultiArray` (a pixel buffer for an image input) and of the outputs to numpy. |
+| Core ML (NPU, zero buffer) | Synchronous native `predictionFromFeatures:error:` on a prepared input | Core ML handles transfers within prediction. SAB prepares the input once before warmup. |
+| Core ML (per-image timings) | `MLModel.predict()` | Includes input and output conversion in coremltools. |
 | Core AI | One call of the inference function | Included. |
 
 A LiteRT artifact can take NHWC input, or quantized int8 input. The runtime converts the input before the timed call, and dequantizes the outputs after it. The conversion is not in the latency.
@@ -114,6 +115,14 @@ A LiteRT artifact can take NHWC input, or quantized int8 input. The runtime conv
 Core ML and Core AI decide which compute unit runs each op. The `cpu` rows allow only the CPU. The `gpu` and `npu` rows prefer the GPU or the Neural Engine, and the runtime can put the ops that this unit does not support on the CPU.
 
 OpenVINO rows read the existing `.onnx` files and compile them on the host, as TensorRT rows do. They set `INFERENCE_PRECISION_HINT` from the precision of the row. On a CPU with no native fp16, the fp16 rows are skipped, because OpenVINO compiles them in f32.
+
+### Power management during timing
+
+SAB started on the Tesla T4, where changes in GPU clocks and power throttling could move a latency result between runs. SAB sets the NVIDIA clocks, watches for throttling, and supports cooling gaps between images. [Original T4 implementation](https://github.com/roboflow/single_artifact_benchmarking/commit/121ff70c1e6fb66c7e5478f9284374a61fbda597)
+
+On the Apple Neural Engine, a gap spent decoding or scoring an image can lower power and change the latency of the next prediction. For Core ML NPU rows with `buffer_time=0`, SAB gives the ANE the same pattern of demand each run. It reuses the first scored input, makes 50 warmup predictions, then times 240 back-to-back predictions with one request in flight. This controls when work reaches the device. macOS still selects its operating power.
+
+The latency column uses this sustained-load measurement (`latency_stats.method = "coreml_native_serial"`). The ordinary per-image predictions supply mAP and their latency summary is saved in `latency_stats.image_loop`. Paced runs and CPU/GPU requests report the image loop directly. Older zero-buffer NPU rows without a method are remeasured on resume. The native timer builds once per process using the Xcode Command Line Tools.
 
 ### Throttle detection
 

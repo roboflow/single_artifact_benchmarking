@@ -1,5 +1,6 @@
 import importlib.metadata
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -10,6 +11,8 @@ from sab.profiler import CPUProfiler
 from sab.runtimes.base import InputSpec, Runtime, pick_image_input
 
 WARMUP_ITERATIONS = 10
+SERIAL_WARMUPS = 50
+SERIAL_ITERATIONS = 240
 
 
 @dataclass(frozen=True)
@@ -58,14 +61,27 @@ def _to_artifact_form(feature: _Feature, tensor: torch.Tensor):
     return np.ascontiguousarray(array.astype(feature.dtype))
 
 
-class CoreMLRuntime(Runtime):
-    """Runs a Core ML artifact. The timed call is `MLModel.predict()`.
+class _CoreMLProfiler(CPUProfiler):
+    image_loop_stats = None
 
-    The timed call includes the conversion of the inputs to `MLMultiArray`, or to a pixel buffer for an
-    image input, and of the outputs
-    back to numpy, because Core ML gives no smaller call. On gpu and npu, Core ML runs the
-    operations that the device does not support on the CPU. An image-type input scales its pixels
-    inside the model, so it takes 0-255 values: its rows set `normalized_in_graph`.
+    def reset(self):
+        super().reset()
+        self.image_loop_stats = None
+
+    def get_stats(self):
+        stats = super().get_stats()
+        if self.image_loop_stats is None:
+            return {**stats, "method": "coremltools_predict"}
+        return {**stats, "method": "coreml_native_serial", "input": "first_evaluated_image",
+                "warmups": SERIAL_WARMUPS, "image_loop": self.image_loop_stats}
+
+
+class CoreMLRuntime(Runtime):
+    """Runs a Core ML artifact. Individual image calls time `MLModel.predict()`.
+
+    The image-loop timer includes conversion between Python and Core ML inputs and outputs.
+    Zero-buffer NPU rows also time predictions under sustained load. Core ML can place ops
+    on the CPU. Image inputs take 0–255 pixel values when the artifact applies scaling.
     """
 
     name: ClassVar[str] = "coreml"
@@ -81,7 +97,8 @@ class CoreMLRuntime(Runtime):
             "npu": ct.ComputeUnit.CPU_AND_NE,
         }[device]
         self.model = ct.models.MLModel(artifact_path, compute_units=compute_units)
-        self.profiler = CPUProfiler()
+        self.profiler = _CoreMLProfiler()
+        self._capture_into = None
         self.input_device = "cpu"
 
         self._features = {
@@ -109,10 +126,40 @@ class CoreMLRuntime(Runtime):
     def run(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         feed = self._to_feed(inputs)
 
+        if self._capture_into is not None:
+            self._capture_into.update(feed)
+            self._capture_into = None
+        if self.profiler.image_loop_stats is not None:
+            self.profiler.reset()  # a new per-image series after a completed native pass
         with self.profiler.profile():
             outputs = self.model.predict(feed)
 
         return {name: torch.from_numpy(np.array(value)) for name, value in outputs.items()}
+
+    @contextmanager
+    def sustained_load_pass(self, busy):
+        """Time a repeated input so dataset processing cannot set the ANE request cadence."""
+        if self.device != "npu":
+            yield
+            return
+
+        from sab.runtimes.coreml_timing import measure_serial
+
+        first_feed = {}
+        self._capture_into = first_feed
+        try:
+            yield
+        finally:
+            self._capture_into = None
+
+        if first_feed:
+            with busy():
+                samples = measure_serial(
+                    self.model.get_compiled_model_path(), first_feed,
+                    warmups=SERIAL_WARMUPS, iterations=SERIAL_ITERATIONS,
+                )
+            self.profiler.image_loop_stats = self.profiler.get_stats()
+            self.profiler.timings[:] = samples
 
     def warmup(self, num_iterations: int = WARMUP_ITERATIONS):
         """Run zero inputs through the model to warm caches before real measurements begin."""
